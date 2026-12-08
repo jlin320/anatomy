@@ -4,6 +4,9 @@
 //   color: [[pattern, '#hex'], ...] overrides colours (first match wins); legend shows them
 //   view:  camera direction: front back left right top bottom, or 'iso-left' / 'iso-right'
 //   note:  short bilingual talking point shown under the buttons
+//   skinMap: paint the skin: 'nerve' (peripheral nerves), 'nerve:MED' (one nerve), 'ref:heart' (referred pain)
+//   skinGhost: see-through skin (opacity) over the shown organ; legend: [['#hex', label], ...] colour key
+import { NERVES } from './dermatome.js';
 export const BRAIN_PRESETS = [
   { group: '神經科 Neurology', items: [
     { id: 'whole', zh: '全腦', en: 'Whole brain', show: ['.'], view: 'iso-left' },
@@ -63,6 +66,87 @@ export const BRAIN_PRESETS = [
 const SK = 'Skeletal system', JT = 'Joints', MU = 'Muscular system', CV = 'Cardiovascular system',
   NV = 'Nervous system & Sense organs', VI = 'Visceral systems';
 const HEART = ['^heart', '^(left|right) (atrium|ventricle)$', 'auricle', 'valve', 'cusp', 'papillary', 'chordae', 'septum'];
+
+// ---------------------------------------------------------------- skin maps: nerves, myotomes, referred pain
+const SKIN_SHOW = { within: ['Regions of human body'], leafOnly: true, show: ['^(?!.*(hair|Eyelash)).*'] };
+const NERVE_LEGEND = Object.values(NERVES).filter((n) => !/Trigeminal|occipital|Cervical|Intercostal|Cluneal|Pudendal/.test(n[1])).map((n) => [n[2], n[0] + ' ' + n[1]]);
+const MYO = [
+  ['C5', 'biceps brachii|Brachialis muscle', '#ff5252', '屈肘 Elbow flexors'], ['C6', 'Extensor carpi radialis', '#ffa726', '伸腕 Wrist extensors'],
+  ['C7', 'triceps brachii', '#ffee58', '伸肘 Elbow extensors'], ['C8', 'Flexor digitorum profundus', '#66bb6a', '屈指 Finger flexors'],
+  ['T1', 'Abductor digiti minimi of hand', '#26c6da', '小指外展 Little-finger abductor'], ['L2', 'Psoas major|Iliacus muscle', '#42a5f5', '屈髖 Hip flexors'],
+  ['L3', 'Rectus femoris|Vastus (lateralis|medialis|intermedius)', '#7e57c2', '伸膝 Knee extensors'], ['L4', 'Tibialis anterior muscle', '#ec407a', '足背屈 Ankle dorsiflexors'],
+  ['L5', 'Extensor hallucis longus', '#a1887f', '大拇趾上翹 Big-toe extensor'], ['S1', '(Medial|Lateral) head of gastrocnemius|Soleus muscle', '#26a69a', '足蹠屈 Ankle plantar flexors'],
+];
+const MYOTOMES = { id: 'myotomes', zh: '肌節：各神經根的代表肌', en: 'Myotomes: key muscle for each nerve root', view: 'front', context: [SK], within: [MU],
+  show: MYO.map((x) => x[1]), color: MYO.map(([k, re, c, l]) => [re, c, `${k} ${l}`]),
+  pins: [['Long head of biceps brachii (right)', 'C5'], ['Extensor carpi radialis longus (right)', 'C6'], ['Lateral head of triceps brachii (right)', 'C7'],
+         ['Flexor digitorum profundus (right)', 'C8'], ['Abductor digiti minimi of hand (right)', 'T1'], ['Psoas major (right)', 'L2'], ['Rectus femoris muscle (right)', 'L3'],
+         ['Tibialis anterior muscle (right)', 'L4'], ['Extensor hallucis longus (right)', 'L5'], ['Medial head of gastrocnemius (right)', 'S1']],
+  note: '肌節：每條神經根支配的代表肌（ASIA 神經學檢查的關鍵肌）。神經根受壓時對應肌肉會無力，例如 L5 受壓（L4–L5 椎間盤突出）大拇趾翹不起來、S1 受壓踮腳尖無力。皮節看「哪裡麻」，肌節看「哪裡無力」。Myotomes: the key muscle for each nerve root (the ASIA exam). A squeezed root weakens its muscle — an L5 root (L4–L5 disc) can’t lift the big toe, an S1 root can’t rise on tiptoe. Dermatomes show where it is numb; myotomes show what is weak.' };
+// ---------------------------------------------------------------- step-by-step stories
+// A story walks a patient through one problem: each step reuses a clinical view (`p`, its preset id),
+// optionally changed by `set`, with its own short caption (`say`) and an optional structure to select
+// (`select`: shows its name, and for key muscles where it starts and ends).
+export const STORIES = [
+  { id: 'story-disc', zh: '腰椎椎間盤突出與坐骨神經痛', en: 'Slipped disc & sciatica', steps: [
+    { p: 'spine', zh: '你的脊椎', en: 'Your spine', say: ['脊椎由一節一節的椎骨疊起來，每兩節之間有一個椎間盤，像避震墊一樣吸收衝擊。', 'The spine is a stack of vertebrae with a disc between each pair, working like a shock absorber.'] },
+    { p: 'disc', zh: '椎間盤突出', en: 'The disc bulges', say: ['椎間盤外圈破裂時，裡面果凍狀的髓核（紅色）會往後擠出來，最常在 L4–L5 與 L5–S1 兩節。', 'When the outer ring of a disc tears, its jelly-like core (red) squeezes out backward — most often at L4–L5 and L5–S1.'] },
+    { p: 'sciatica', zh: '壓到神經根', en: 'It presses on a nerve root', say: ['突出的髓核壓到旁邊的神經根，神經根往下組成坐骨神經（黃色），所以痛會從屁股一路傳到腿。', 'The bulge presses on the nerve root beside it. The roots join to form the sciatic nerve (yellow), so the pain travels from the buttock down the leg.'] },
+    { p: 'shingles', zh: '痛和麻會沿著「皮節」走', en: 'Pain and numbness follow the dermatome', set: { view: 'iso-left', focus: ['Anterior region of leg \\(right', 'Dorsum of foot \\(right', 'Lateral border of foot \\(right', 'Posterior region of leg \\(right'],
+      pins: [['Anterior region of leg (right)', 'L5 小腿外側、腳背 Outer shin, top of foot'], ['Lateral border of foot (right)', 'S1 腳外緣、腳底 Outer foot, sole']] },
+      say: ['每條神經根負責一條皮膚（皮節）。L5 受壓：小腿外側與腳背麻；S1 受壓：腳外緣與腳底麻。點皮膚可看是哪一節。', 'Each root supplies a strip of skin (a dermatome). A squeezed L5 root: outer shin and top of the foot; S1: outer edge and sole of the foot. Tap the skin to see which level.'] },
+    { p: 'myotomes', zh: '也可能無力', en: 'It can also cause weakness', say: ['神經根也管肌肉。L5 受壓時大拇趾翹不起來，S1 受壓時踮腳尖沒力。出現明顯無力、大小便失禁或鞍部麻木要立刻回診。', 'Nerve roots also run muscles: a squeezed L5 can’t lift the big toe, S1 can’t rise on tiptoe. Marked weakness, loss of bladder or bowel control, or numbness in the saddle area needs urgent review.'] },
+    { p: 'core', zh: '什麼有幫助', en: 'What helps', say: ['大多數人 6–12 週內會改善。保持活動、規律走路、避免久坐與彎腰搬重物，配合復健訓練核心肌群（紅框內的肌肉）支撐脊椎。', 'Most people improve within 6–12 weeks. Keep moving, walk regularly, avoid long sitting and lifting with a bent back, and train the core muscles shown here to support the spine.'] },
+  ] },
+  { id: 'story-cuff', zh: '肩膀痛：旋轉肌袖', en: 'Shoulder pain: the rotator cuff', steps: [
+    { p: 'shoulder', zh: '肩關節', en: 'The shoulder joint', say: ['肩關節像高爾夫球放在球座上：活動度很大，但要靠四條旋轉肌袖肌肉把肱骨頭穩穩壓在關節窩裡。', 'The shoulder is like a golf ball on a tee: very mobile, but it relies on four rotator cuff muscles to hold the ball of the humerus in its socket.'] },
+    { p: 'cufftear', zh: '棘上肌：走在肩峰下方', en: 'Supraspinatus runs under the acromion', select: 'Supraspinatus muscle (right)', set: { lesions: null, pins: null, view: 'top' },
+      say: ['棘上肌從肩胛骨上方（綠點）出發，穿過肩峰下方的窄縫，接到肱骨上方（藍點）。手舉高時這裡容易被夾擠、磨損。', 'Supraspinatus starts on top of the shoulder blade (green dot), passes through the narrow gap under the acromion and attaches to the top of the humerus (blue dot). Raising the arm can pinch and wear it here.'] },
+    { p: 'cufftear', zh: '撕裂', en: 'A tear', say: ['肌腱長期磨損或跌倒受傷會撕裂（紅點）：手舉不高、夜間側睡壓到會痛。小的撕裂多半靠復健就能改善。', 'Long-term wear or a fall can tear the tendon (red dot): it hurts to raise the arm and to lie on that side at night. Small tears usually improve with rehab.'] },
+    { p: 'shoulder', zh: '什麼有幫助', en: 'What helps', say: ['先減少手舉過肩的動作，再循序做鐘擺運動、彈力帶外旋與肩胛穩定訓練，強化其他肌肉分擔。持續無力或外傷後無法舉手請回診評估。', 'Cut down overhead work at first, then build up pendulum exercises, band external rotation and shoulder-blade training so the other muscles share the load. Ongoing weakness, or not being able to lift the arm after an injury, needs review.'] },
+  ] },
+  { id: 'story-handnumb', zh: '手麻：問題在哪裡？', en: 'Numb hand: where is the problem?', steps: [
+    { p: 'cts', zh: '腕隧道', en: 'The carpal tunnel', say: ['正中神經（黃色）和九條屈指肌腱一起穿過手腕的「腕隧道」，上面蓋著一條韌帶。空間很小，腫起來就壓到神經。', 'The median nerve (yellow) runs through the carpal tunnel in the wrist with nine finger tendons, under a tight ligament. There is little room, so any swelling squeezes the nerve.'] },
+    { p: 'ctsmap', zh: '正中神經受壓：拇指到無名指一半', en: 'Median nerve: thumb to half the ring finger', say: ['腕隧道症候群麻在拇指、食指、中指與無名指拇指側，小指不麻，常半夜麻醒。', 'Carpal tunnel numbness covers the thumb, index, middle and half the ring finger, not the little finger, and often wakes people at night.'] },
+    { p: 'cubitalmap', zh: '尺神經受壓：小指', en: 'Ulnar nerve: the little finger', say: ['如果是小指和無名指另一半麻，多半是手肘內側的尺神經受壓（肘隧道症候群）。', 'If the little finger and the other half of the ring finger are numb, the ulnar nerve at the inner elbow is more likely (cubital tunnel).'] },
+    { p: 'shingles', zh: '還是脖子？', en: 'Or is it the neck?', set: { view: 'front', focus: ['Palm \\(right', 'Palmar surfaces of digits of hand \\(right', 'Anterior region of forearm \\(right'],
+      pins: [['Radial foveola (right)', 'C6 拇指 Thumb'], ['Palm (right)', 'C7 中指 Middle finger'], ['Medial border of forearm (right)', 'C8 小指 Little finger']] },
+      say: ['頸椎神經根受壓時，麻木沿皮節延伸到手臂：C6 到拇指、C7 到中指、C8 到小指，常合併脖子痛。', 'A squeezed neck root gives numbness along a dermatome down the arm: C6 to the thumb, C7 the middle finger, C8 the little finger — often with neck pain.'] },
+    { p: 'ctsmap', zh: '什麼有幫助', en: 'What helps', say: ['腕隧道症候群：夜間戴護腕讓手腕保持平直、減少長時間用力彎手腕；持續麻木、肌肉萎縮時可考慮注射或手術。', 'Carpal tunnel: a night splint keeping the wrist straight and less sustained gripping with a bent wrist; injection or surgery if numbness persists or the thumb muscles waste.'] },
+  ] },
+  { id: 'story-chest', zh: '同一個位置痛，原因可能不同', en: 'Same place, different causes: chest & upper belly pain', steps: [
+    { p: 'refheart', zh: '心臟', en: 'The heart', say: ['心臟的痛常在胸骨後，可延伸到左手臂、下巴或背部，活動時加重。這種痛要立刻就醫。', 'Heart pain is felt behind the breastbone and may spread to the left arm, jaw or back, worse with exertion. This needs urgent care.'] },
+    { p: 'refstomach', zh: '胃', en: 'The stomach', say: ['胃與十二指腸的痛在心窩，常和吃東西有關（飯後或空腹）。', 'Stomach and duodenal pain sits just under the breastbone and is usually linked to meals (after eating or when hungry).'] },
+    { p: 'refgallbladder', zh: '膽囊', en: 'The gallbladder', say: ['膽囊痛在右上腹，常在油膩餐後，可轉到右肩胛下方。', 'Gallbladder pain is in the right upper belly, often after a fatty meal, and may go under the right shoulder blade.'] },
+    { p: 'costochondritis', zh: '肋軟骨', en: 'The rib cartilage', say: ['肋軟骨炎：按壓胸骨旁會痛、深呼吸或轉身加重，屬良性，但要先排除心臟與肺部原因。', 'Costochondritis: pressing beside the breastbone hurts, deep breaths and twisting make it worse; harmless, but heart and lung causes come first.'] },
+    { p: 'shingles', zh: '皮膚神經：帶狀皰疹', en: 'A skin nerve: shingles', set: { view: 'front' }, say: ['帶狀皰疹沿單一皮節、只在一側，疹子出現前幾天可能只有刺痛或灼熱。', 'Shingles follows one dermatome on one side; for a few days before the rash there may only be tingling or burning.'] },
+  ] },
+  { id: 'story-heel', zh: '腳跟痛：足底筋膜炎', en: 'Heel pain: plantar fasciitis', steps: [
+    { p: 'plantarf', zh: '足底筋膜', en: 'The plantar fascia', say: ['足底筋膜從腳跟延伸到腳趾，像弓弦一樣撐住足弓。在腳跟的附著處反覆拉扯就會發炎疼痛（紅點）。', 'The plantar fascia runs from the heel to the toes like a bowstring holding up the arch. Repeated pulling where it attaches to the heel makes it sore (red dot).'] },
+    { p: 'legmuscles', zh: '小腿太緊會加重', en: 'Tight calves add to it', select: 'Medial head of gastrocnemius (right)', set: { view: 'back-right', focus: ['gastrocnemius \\(right', 'soleus muscle \\(right'] },
+      say: ['腓腸肌從膝蓋後方（綠點）經阿基里斯腱接到腳跟（藍點）。小腿越緊，走路時腳跟被拉得越厲害。', 'The calf muscle runs from behind the knee (green dot) through the Achilles tendon to the heel (blue dot). The tighter the calf, the harder the heel gets pulled with each step.'] },
+    { p: 'plantarf', zh: '什麼有幫助', en: 'What helps', say: ['早上下床前先伸展小腿與腳底、穿有足弓支撐的鞋、避免赤腳走硬地、控制體重；大多數人數個月內會改善。', 'Stretch the calf and sole before getting out of bed, wear shoes with arch support, avoid walking barefoot on hard floors and manage weight; most people get better within months.'] },
+  ] },
+];
+
+const SKIN_GHOST ={ skinGhost: 0.5, frameY: [0.38, 1], legend: [['#ff2020', '常見疼痛區 Usually felt here'], ['#ffa340', '可能延伸區 May spread here']] };
+const REFERRED = [
+  { id: 'refheart', zh: '牽涉痛：心臟（心絞痛、心肌梗塞）', en: 'Referred pain: heart (angina, heart attack)', view: 'front', within: [CV], show: HEART, skinMap: 'ref:heart', ...SKIN_GHOST,
+    note: '心臟缺氧的痛經 T1–T4 神經進入脊髓，所以感覺在胸骨後與左胸，並可延伸到左臂內側、頸部、下巴或背部。女性、糖尿病與老人常不典型（喘、冒冷汗、上腹痛）。胸痛請立即就醫。Heart pain enters the spinal cord at T1–T4, so it is felt behind the breastbone and in the left chest and may spread to the inner left arm, neck, jaw or back. Women, people with diabetes and older adults often have atypical symptoms (breathlessness, sweating, upper-abdominal pain). Chest pain needs urgent care.' },
+  { id: 'refdiaphragm', zh: '牽涉痛：橫膈膜（肩膀頂端痛）', en: 'Referred pain: diaphragm (shoulder-tip pain)', view: 'front', within: [MU], show: ['^Diaphragm$'], skinMap: 'ref:diaphragm', ...SKIN_GHOST,
+    note: '橫膈膜由膈神經（C3–C5）支配，受刺激時（腹腔出血、膽囊或肝臟發炎、脾臟破裂、腹腔鏡手術後的氣體）痛會轉到肩膀頂端（Kehr 徵象），容易被誤當成肩膀問題。The diaphragm is supplied by the phrenic nerve (C3–C5): irritation by blood, an inflamed gallbladder or liver, a ruptured spleen or gas after keyhole surgery is felt at the tip of the shoulder (Kehr’s sign) and can be mistaken for a shoulder problem.' },
+  { id: 'refgallbladder', zh: '牽涉痛：膽囊（膽結石、膽囊炎）', en: 'Referred pain: gallbladder (gallstones)', view: 'front', within: [VI], show: ['^Gallbladder', '^Liver'], skinMap: 'ref:gallbladder', ...SKIN_GHOST,
+    color: [['Gallbladder', '#3fbf5f', '膽囊 Gallbladder'], ['Liver', '#8a4a3a', '肝臟 Liver']],
+    note: '膽囊痛在右上腹或上腹，常在吃油膩食物後，可轉到右肩胛骨下方；刺激橫膈膜時痛到右肩。右上腹痛合併發燒或黃疸請盡快就醫。Gallbladder pain is in the right upper or upper-middle abdomen, often after a fatty meal, and may spread under the right shoulder blade; if the diaphragm is irritated, to the right shoulder tip. Right upper pain with fever or jaundice needs prompt care.' },
+  { id: 'refstomach', zh: '牽涉痛：胃與十二指腸（潰瘍）', en: 'Referred pain: stomach & duodenum (ulcer)', view: 'front', within: [VI], show: ['^Stomach', '^Duodenum'], skinMap: 'ref:stomach', ...SKIN_GHOST,
+    note: '胃與十二指腸的痛（潰瘍、胃炎）在上腹正中（心窩），後壁潰瘍可穿到背部。上腹痛也可能是心臟問題，合併喘或冒冷汗要先排除。Stomach and duodenal pain (ulcer, gastritis) is in the upper middle abdomen; an ulcer on the back wall may go through to the back. Upper-abdominal pain can also be the heart — rule that out if there is breathlessness or sweating.' },
+  { id: 'refpancreas', zh: '牽涉痛：胰臟（胰臟炎）', en: 'Referred pain: pancreas (pancreatitis)', view: 'front', within: [VI], show: ['^Pancreas'], skinMap: 'ref:pancreas', ...SKIN_GHOST,
+    note: '胰臟炎的痛在上腹，常像一條帶子穿到背部，身體前傾坐著稍緩解；常與喝酒或膽結石有關。Pancreatitis pain is in the upper abdomen and often bores straight through to the back like a band; sitting and leaning forward eases it a little. Often linked to alcohol or gallstones.' },
+  { id: 'refappendix', zh: '牽涉痛：闌尾炎（痛的位置會移動）', en: 'Referred pain: appendicitis (the pain moves)', view: 'front', within: [VI], show: ['^Vermiform appendix', '^Caecum|^Cecum'], skinMap: 'ref:appendix', ...SKIN_GHOST, frameY: [0.38, 0.75],
+    note: '闌尾炎早期是肚臍周圍模糊的痛（T10，橘色），數小時後發炎波及腹壁，痛移到右下腹（麥氏點，紅色），走路或咳嗽加劇。The pain starts vaguely around the navel (T10, orange) and over several hours moves to the right lower abdomen (McBurney’s point, red) as the inflammation reaches the abdominal wall; walking and coughing make it worse.' },
+  { id: 'refkidney', zh: '牽涉痛：腎臟與輸尿管（腎結石）', en: 'Referred pain: kidney & ureter (kidney stone)', view: 'iso-right', within: [VI], show: ['^Kidney \\(right', '^Ureter \\(right'], skinMap: 'ref:kidney', ...SKIN_GHOST, frameY: [0.3, 0.8],
+    note: '腎臟痛在腰側（肋骨與脊椎交角，紅色）；結石往下移動時，痛會轉到下腹、鼠蹊與大腿內側（橘色），常一陣一陣、坐立難安。發燒合併腰痛可能是腎盂腎炎，需就醫。Kidney pain is in the flank, where the lowest rib meets the spine (red); as a stone moves down the ureter the pain moves to the lower abdomen, groin and inner thigh (orange), comes in waves and makes it hard to keep still. Flank pain with fever may be a kidney infection and needs care.' },
+];
 
 // Colours for the whole-body model (Z-Anatomy's own colours live in shader nodes that do not
 // export). First matching rule wins; tested against "system / group / … / structure name".
@@ -460,6 +544,33 @@ export const BODY_PRESETS = [
       pins: [['Frontal region (right)', 'V1 眼支 Ophthalmic'], ['Infra-orbital region (right)', 'V2 上頜支 Maxillary'], ['Mental region (right)', 'V3 下頜支 Mandibular'],
              ['Nasal region (right)', '鼻尖 Nose tip (Hutchinson)']],
       note: '臉部由三叉神經三個分支負責感覺：V1 額頭與眼、V2 臉頰與上唇、V3 下巴與下唇。V1（眼支）帶狀皰疹可侵犯眼睛（角膜炎、葡萄膜炎）；鼻尖或鼻側出現水泡（Hutchinson 徵象）表示眼睛受侵犯機會高，需盡快轉介眼科。The face is supplied by the three trigeminal branches: V1 forehead and eye, V2 cheek and upper lip, V3 jaw and lower lip. Shingles in V1 can involve the eye (keratitis, uveitis); blisters on the tip or side of the nose (Hutchinson’s sign) mean a high chance of eye involvement — refer to ophthalmology urgently.' },
+  ] },
+  { group: '神經地圖與牽涉痛 Nerve maps & referred pain', items: [
+    MYOTOMES,
+    { id: 'nervemap', zh: '周邊神經皮膚分布（正面）', en: 'Peripheral nerve skin map (front)', ...SKIN_SHOW, view: 'front', skinMap: 'nerve',
+      pins: [['Palm (right)', '正中神經 Median'], ['Lateral border of forearm (right)', '肌皮神經 Musculocutaneous'], ['Medial border of forearm (right)', '前臂內側皮神經 Medial cut. n. of forearm'],
+             ['Anterior region of thigh (right)', '股神經 Femoral'], ['Anterior region of leg (left)', '隱神經（內側）Saphenous (inner shin)'], ['Dorsum of foot (right)', '腓淺神經 Superficial fibular'],
+             ['Deltoid region (right)', '腋神經 Axillary']],
+      legend: NERVE_LEGEND,
+      note: '周邊神經（如正中、尺、橈神經）受傷或壓迫時，麻木範圍跟著「神經」的分布走；神經根（如腰椎椎間盤突出）受壓時則跟著「皮節」走。兩張圖對照，可分辨問題在手腕、手肘還是脖子、腰。點選皮膚顯示該處的神經。Damage to a limb nerve (median, ulnar, radial…) causes numbness in that nerve’s area; a squeezed nerve root (e.g. a slipped disc) follows the dermatome instead. Comparing the two maps helps tell a wrist or elbow problem from a neck or back problem. Tap the skin to see which nerve supplies it.' },
+    { id: 'nervemapback', zh: '周邊神經皮膚分布（背面）', en: 'Peripheral nerve skin map (back)', ...SKIN_SHOW, view: 'back', skinMap: 'nerve',
+      pins: [['Dorsum of hand (right)', '橈神經 Radial'], ['Posterior region of arm (right)', '橈神經 Radial'], ['Posterior region of thigh (right)', '股後皮神經 Post. femoral cut.'],
+             ['Lateral border of foot (right)', '腓腸神經 Sural'], ['Heel region (right)', '脛神經 Tibial'], ['Gluteal region (right)', '臀皮神經 Cluneal']],
+      legend: NERVE_LEGEND,
+      note: '背面：手背拇指側由橈神經、小指側由尺神經負責；小腿後外側與腳外緣是腓腸神經。點選皮膚顯示該處的神經。Back view: the thumb side of the back of the hand is radial, the little-finger side ulnar; the back-outer calf and outer foot are the sural nerve. Tap the skin to see which nerve supplies it.' },
+    { id: 'ctsmap', zh: '腕隧道症候群：麻木範圍（正中神經）', en: 'Carpal tunnel: where it goes numb (median nerve)', ...SKIN_SHOW, view: 'front', skinMap: 'nerve:MED',
+      focus: ['Palm \\(right', 'Palmar surfaces of digits of hand \\(right', 'Anterior region of wrist \\(right'],
+      note: '正中神經在腕隧道受壓：麻木在拇指、食指、中指與無名指拇指側（手掌面與指尖背面），小指不麻；常夜間麻醒、甩手會改善。小指也麻要考慮尺神經或頸椎（C8）。Median nerve squeezed in the carpal tunnel: numbness in the thumb, index, middle and the thumb side of the ring finger (palm side and the backs of the fingertips), sparing the little finger; often wakes people at night and eases with shaking the hand. If the little finger is numb too, think of the ulnar nerve or the neck (C8).' },
+    { id: 'cubitalmap', zh: '肘隧道症候群：麻木範圍（尺神經）', en: 'Cubital tunnel: where it goes numb (ulnar nerve)', ...SKIN_SHOW, view: 'front', skinMap: 'nerve:ULN',
+      focus: ['Palm \\(right', 'Palmar surfaces of digits of hand \\(right', 'Dorsum of hand \\(right'],
+      note: '尺神經在手肘內側（「麻筋」）受壓：小指與無名指小指側麻木，手掌與手背都會；嚴重時手部小肌肉萎縮、手指不靈活。避免長時間彎肘（講電話、睡覺時手肘彎曲）。Ulnar nerve squeezed at the inner elbow (the “funny bone”): numbness in the little finger and the little-finger half of the ring finger, front and back; in severe cases the small hand muscles waste. Avoid keeping the elbow bent for long (phone calls, sleeping with bent arms).' },
+    { id: 'meralgia', zh: '感覺異常性股痛（股外側皮神經）', en: 'Meralgia paresthetica (lateral femoral cutaneous nerve)', ...SKIN_SHOW, view: 'iso-left', skinMap: 'nerve:LFC',
+      focus: ['Anterior region of thigh \\(right', 'Gluteal region \\(right'],
+      note: '股外側皮神經在骨盆前緣（髂前上棘內側）受壓：大腿前外側灼熱、刺痛、麻木，但沒有無力。常見於褲頭或腰帶太緊、肥胖、懷孕、糖尿病。The lateral femoral cutaneous nerve gets squeezed near the front of the pelvis: burning, tingling or numbness on the front-outer thigh, with no weakness. Common with tight belts or waistbands, obesity, pregnancy and diabetes.' },
+    { id: 'footdrop', zh: '腓神經麻痺（垂足）：麻木範圍', en: 'Fibular (peroneal) nerve palsy: numb areas', ...SKIN_SHOW, view: 'iso-left', skinMap: 'nerve:SFN',
+      focus: ['Anterior region of leg \\(right', 'Dorsum of foot \\(right'],
+      note: '腓總神經繞過腓骨頭，翹腳、久蹲、石膏太緊易受壓：腳板抬不起來（垂足）、小腿外側與腳背麻木（腓淺神經區，彩色處）。與 L5 神經根病變不同的是：髖外展與足內翻力量正常。The common fibular nerve winds round the head of the fibula and is squeezed by crossing the legs, long squatting or a tight cast: foot drop plus numbness on the outer shin and top of the foot (superficial fibular area, coloured). Unlike an L5 root problem, hip abduction and turning the foot in stay strong.' },
+    ...REFERRED,
   ] },
 ];
 

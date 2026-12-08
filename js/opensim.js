@@ -128,6 +128,9 @@ const GROUP_ZH = {
   Quadriceps: '股四頭肌', 'Calf (plantarflexors)': '小腿後肌群（蹠屈）', 'Shin (dorsiflexors)': '小腿前肌群（背屈）',
 };
 
+const DEBUG_EFF = false;
+const COLOR_MODES =[['effort', '出力 Effort'], ['stretch', '拉長／縮短 Stretch'], ['plain', '單色 Plain']];
+
 // ---------------------------------------------------------------- exercise library (degrees; pelvis_t* in metres)
 // Periodic cubic (Catmull-Rom) through [phase, value] keys on a 0..1 loop.
 function cyc(keys, p) {
@@ -164,7 +167,7 @@ const SYNTH = [
     keys: [[0, SIT], [0.15, SIT], [0.45, { ...SIT, knee_angle_r: 0, ankle_angle_r: 10 }], [0.65, 'hold'], [1, SIT]],
     groups: ['Quadriceps'],
     note: '膝關節術後股四頭肌訓練。Quadriceps strengthening after knee surgery / for knee OA.' },
-  { id: 'bike', zh: '臥式腳踏車', en: 'Recumbent bike pedalling', dur: 1.5, prop: 'seat', propAt: 0, trace: true,
+  { id: 'bike', zh: '臥式腳踏車', en: 'Recumbent bike pedalling', dur: 1.5, prop: 'seat', propAt: 0, trace: true, effort: false,
     fn: (p) => {
       const a = 2 * Math.PI * p, b = a + Math.PI;
       return { pelvis_tilt: 22, lumbar_extension: -8, pelvis_ty: 0.72,
@@ -180,11 +183,12 @@ const SYNTH = [
     groups: ['Hip flexors', 'Quadriceps'],
     note: '膝伸直時股直肌與髂腰肌出力；觀察膕旁肌被拉長。Rectus femoris & iliopsoas work; hamstrings lengthen (yellow).' },
   { id: 'heel', zh: '踮腳尖', en: 'Heel raise', dur: 3, anchor: { feet: 'both', at: 'toe' },
-    keys: [[0, {}], [0.15, {}], [0.45, { ankle_angle_r: -28, ankle_angle_l: -28, mtp_angle_r: 25, mtp_angle_l: 25 }], [0.65, 'hold'], [1, {}]],
+    keys: [[0, {}], [0.15, {}], [0.45, { ankle_angle_r: -28, ankle_angle_l: -28, mtp_angle_r: 25, mtp_angle_l: 25, pelvis_tilt: -8 }], [0.65, 'hold'], [1, {}]],
     groups: ['Calf (plantarflexors)'],
     note: '小腿肌力與平衡訓練。Calf strength and balance.' },
   { id: 'hipabd', zh: '站姿髖外展', en: 'Standing hip abduction', dur: 3.5, anchor: { feet: 'left', at: 'heel' },
-    keys: [[0, {}], [0.15, {}], [0.45, { hip_adduction_r: -30, pelvis_list: -3, lumbar_bending: 3 }], [0.65, 'hold'], [1, {}]],
+    // the weight shifts over the standing (left) leg first, then the right leg lifts out to the side
+    keys: [[0, {}], [0.12, {}], [0.25, { hip_adduction_l: 6, hip_adduction_r: -6 }], [0.45, { hip_adduction_l: 6, hip_adduction_r: -30, pelvis_list: -3, lumbar_bending: 3 }], [0.65, 'hold'], [0.85, { hip_adduction_l: 6, hip_adduction_r: -6 }], [1, {}]],
     groups: ['Gluteals & hip rotators'],
     note: '臀中肌訓練；臀中肌無力會出現垂德倫堡步態。Gluteus medius; weakness causes Trendelenburg gait.' },
   // --- sports (hand-made key poses; right-handed athlete). `lift` raises the body off the floor (jump).
@@ -407,7 +411,8 @@ export async function loadMovement(ctx) {
     p.info = () => {
       const pct = Math.round((p.len / p.len0 - 1) * 100);
       const gz = mu.groups.map((g) => GROUP_ZH[g] || g).join('、');
-      return `長度 Length ${(p.len * 100).toFixed(1)} cm（${pct > 0 ? '+' : ''}${pct}% 相對站姿 vs standing）· 最大肌力 Max force ${Math.round(mu.fmax)} N${gz ? ' · ' + gz : ''}`;
+      const eff = p.act != null ? `出力 Effort ${Math.round(p.act * 100)}% · ` : '';
+      return `${eff}長度 Length ${(p.len * 100).toFixed(1)} cm（${pct > 0 ? '+' : ''}${pct}% 相對站姿 vs standing）· 最大肌力 Max force ${Math.round(mu.fmax)} N${gz ? ' · ' + gz : ''}`;
     };
     parts.set(p.pid, p);
     muscles.push(p);
@@ -443,13 +448,180 @@ export async function loadMovement(ctx) {
   updateMuscles();
   for (const p of muscles) p.len0 = p.len;
 
-  // colouring: stretch (blue short – grey – red long) or plain red
-  let colorMode = store.get('muscleColor', 'stretch');
+  // muscle effort (static optimisation) ---------------------------------------
+  // For each exercise, once: inverse dynamics with every body as a point mass at the centre of its bones
+  // (gravity, the body's own accelerations, and the floor pushing up under the feet), then the leg-muscle
+  // activations that produce the needed hip, knee and ankle moments with the least total effort (sum of
+  // activation², as in OpenSim's Static Optimization). Good enough to show which muscles work when;
+  // not a measurement of a real person.
+  const GRAV = 9.81, NEFF = 96, EPS = 1e-3, RESERVE = 15;
+  const LEGQ = Object.fromEntries(['r', 'l'].map((s) => [s, ['hip_flexion', 'hip_adduction', 'hip_rotation', 'knee_angle', 'ankle_angle']
+    .map((n) => `${n}_${s}`).filter((n) => coords[n] && !coords[n].locked)]));
+  const bodyNames = Object.keys(meta.bodies);
+  const bodyMass = bodyNames.map((n) => meta.bodies[n].mass || 0);
+  const bodyCom = bodyNames.map((n) => (bodyBox[n].isEmpty() ? new THREE.Vector3() : bodyBox[n].getCenter(new THREE.Vector3())));
+  const sideMus = { r: muscles.filter((p) => p.mu.side === 'r'), l: muscles.filter((p) => p.mu.side === 'l') };
+  const muscleLen = (p) => { const pts = musclePoints(p); let l = 0; for (let i = 0; i < pts.length - 1; i++) l += pts[i].distanceTo(pts[i + 1]); return l; };
+  const lowerLegMass = (s) => ['tibia', 'patella', 'talus', 'calcn', 'toes'].reduce((t, b) => t + (meta.bodies[`${b}_${s}`]?.mass || 0), 0);
+
+  function solveSO(A, Q, nm) {                 // min Σa² + Σ(reserve)², A·a + RESERVE·r = Q, 0 ≤ a ≤ 1
+    const nc = Q.length, fixed = new Array(nm).fill(null), a = new Float64Array(nm);
+    for (let it = 0; it < 15; it++) {
+      const Qr = Q.slice();
+      for (let m = 0; m < nm; m++) if (fixed[m] !== null) for (let c = 0; c < nc; c++) Qr[c] -= A[c][m] * fixed[m];
+      const M = Array.from({ length: nc }, (_, i) => Array.from({ length: nc }, (_, j) => {
+        let s = i === j ? RESERVE * RESERVE : 0;
+        for (let m = 0; m < nm; m++) if (fixed[m] === null) s += A[i][m] * A[j][m];
+        return s;
+      }));
+      // Gaussian elimination
+      const lam = Qr.slice();
+      for (let i = 0; i < nc; i++) {
+        let piv = i;
+        for (let r = i + 1; r < nc; r++) if (Math.abs(M[r][i]) > Math.abs(M[piv][i])) piv = r;
+        [M[i], M[piv]] = [M[piv], M[i]]; [lam[i], lam[piv]] = [lam[piv], lam[i]];
+        for (let r = i + 1; r < nc; r++) {
+          const f = M[r][i] / M[i][i];
+          for (let k = i; k < nc; k++) M[r][k] -= f * M[i][k];
+          lam[r] -= f * lam[i];
+        }
+      }
+      for (let i = nc - 1; i >= 0; i--) { for (let k = i + 1; k < nc; k++) lam[i] -= M[i][k] * lam[k]; lam[i] /= M[i][i]; }
+      let changed = false;
+      for (let m = 0; m < nm; m++) {
+        if (fixed[m] !== null) { a[m] = fixed[m]; continue; }
+        let v = 0;
+        for (let c = 0; c < nc; c++) v += A[c][m] * lam[c];
+        a[m] = v;
+        if (v < 0) { fixed[m] = 0; changed = true; } else if (v > 1) { fixed[m] = 1; changed = true; }
+      }
+      if (!changed) break;
+    }
+    for (let m = 0; m < nm; m++) a[m] = Math.max(0, Math.min(1, a[m]));
+    return a;
+  }
+
+  function computeEffort(mo) {
+    if (mo._eff !== undefined) return mo._eff;
+    if (mo.effort === false) return (mo._eff = null);
+    const dt = mo.dur / NEFF, k = mo.data ? 3 : 2;
+    // seat / bed height (what the body rests on), if the exercise has one
+    let rest = null;
+    if (mo.prop === 'stool' || mo.prop === 'seat' || mo.prop === 'bed') { setPose(mo, mo.propAt || 0); rest = boxOf(['pelvis']).min.y; }
+    const S = [];
+    for (let i = 0; i < NEFF; i++) {
+      setPose(mo, i / NEFF);
+      const s = { q: { ...q }, com: bodyNames.map((n, b) => bodyCom[b].clone().applyMatrix4(W[n]).add(ground.position)), feet: {}, held: {} };
+      for (const sd of ['r', 'l']) {
+        const pts = ['heel', 'mid', 'toe'].map((kk) => ({ kk, v: ptG(footPts[sd][kk]).add(ground.position) }));
+        s.feet[sd] = mo.prop === 'bed' ? [] : pts.filter((x) => x.v.y < floorY + 0.012);
+        // lying on a bed: a leg resting on it needs no muscle work
+        s.held[sd] = mo.prop === 'bed' && boxOf(['calcn_' + sd]).min.y < rest + 0.04;
+      }
+      s.seated = rest !== null && mo.prop !== 'bed' && boxOf(['pelvis']).min.y < rest + 0.02;
+      S.push(s);
+    }
+    const act = muscles.map(() => new Float32Array(NEFF));
+    const idx = new Map(muscles.map((p, i) => [p, i]));
+    const up = new THREE.Vector3(0, GRAV, 0);
+    for (let i = 0; i < NEFF; i++) {
+      const s = S[i], ip = S[(i + k) % NEFF], im = S[(i - k + NEFF) % NEFF];
+      const need = s.com.map((x, b) => ip.com[b].clone().sub(x).sub(x.clone().sub(im.com[b])).divideScalar((k * dt) ** 2).add(up).multiplyScalar(bodyMass[b]));   // m(a − g)
+      // floor reaction: the whole body's m(a − g), shared between the feet in contact
+      const forces = [];                          // { side, F, cop (world), body }
+      const inContact = ['r', 'l'].filter((sd) => s.feet[sd].length);
+      if (s.seated) {                             // sitting: the seat carries the body, the feet only the lower legs
+        for (const sd of inContact) {
+          const c = s.feet[sd].reduce((t, x) => t.add(x.v), new THREE.Vector3()).multiplyScalar(1 / s.feet[sd].length);
+          forces.push({ side: sd, F: new THREE.Vector3(0, GRAV * lowerLegMass(sd) * 0.5, 0), cop: c, body: 'calcn_' + sd });
+        }
+      } else if (inContact.length) {
+        const F = need.reduce((t, x) => t.add(x), new THREE.Vector3());
+        if (F.y > 1) {
+          const M = bodyMass.reduce((t, x) => t + x, 0);
+          const C = s.com.reduce((t, x, b) => t.addScaledVector(x, bodyMass[b] / M), new THREE.Vector3());
+          const pStar = C.clone().addScaledVector(F, -(C.y - floorY) / F.y);   // line of the push passes through the centre of mass
+          const seg = (sd) => {
+            const ps = s.feet[sd].map((x) => x.v);
+            const order = ['heel', 'mid', 'toe'].filter((kk) => s.feet[sd].some((x) => x.kk === kk));
+            const A = s.feet[sd].find((x) => x.kk === order[0]).v, B = s.feet[sd].find((x) => x.kk === order[order.length - 1]).v;
+            const d = B.clone().sub(A), L2 = d.lengthSq();
+            const t = L2 > 1e-8 ? Math.max(0, Math.min(1, pStar.clone().sub(A).dot(d) / L2)) : 0;
+            return { cop: A.clone().addScaledVector(d, t), centre: ps.reduce((u, v) => u.add(v), new THREE.Vector3()).multiplyScalar(1 / ps.length),
+              body: order.length === 1 && order[0] === 'toe' ? 'toes_' + sd : 'calcn_' + sd };
+          };
+          if (inContact.length === 1) {
+            const g = seg(inContact[0]);
+            forces.push({ side: inContact[0], F, cop: g.cop, body: g.body });
+          } else {
+            const gr = seg('r'), gl = seg('l'), d = gr.centre.clone().sub(gl.centre);
+            const t = Math.max(0, Math.min(1, pStar.clone().sub(gl.centre).dot(d) / Math.max(1e-6, d.lengthSq())));
+            forces.push({ side: 'r', F: F.clone().multiplyScalar(t), cop: gr.cop, body: gr.body });
+            forces.push({ side: 'l', F: F.clone().multiplyScalar(1 - t), cop: gl.cop, body: gl.body });
+          }
+        }
+      }
+      // joint moments and muscle moment arms by small changes of each leg coordinate (pelvis held still)
+      Object.assign(q, s.q); fk();
+      const copLocal = forces.map((f) => f.cop.clone().sub(ground.position).applyMatrix4(W[f.body].clone().invert()));
+      for (const sd of ['r', 'l']) {
+        if (s.held[sd] || !LEGQ[sd].length) continue;
+        const mus = sideMus[sd];
+        const Q = [], A = [];
+        // sitting: the seat under the thigh holds the hip, so only the knee and ankle need muscles
+        for (const c of LEGQ[sd].filter((n) => !s.seated || !n.startsWith('hip'))) {
+          const sample = (dv) => {
+            Object.assign(q, s.q); q[c] += dv; fk();
+            return { com: bodyNames.map((n, b) => bodyCom[b].clone().applyMatrix4(W[n])), cop: forces.map((f, j) => copLocal[j].clone().applyMatrix4(W[f.body])), len: mus.map(muscleLen) };
+          };
+          const P1 = sample(EPS), P0 = sample(-EPS);
+          let Qc = 0;
+          for (let b = 0; b < bodyNames.length; b++) Qc += need[b].dot(P1.com[b].clone().sub(P0.com[b])) / (2 * EPS);
+          forces.forEach((f, j) => { Qc -= f.F.dot(P1.cop[j].clone().sub(P0.cop[j])) / (2 * EPS); });
+          // ligaments, not muscles, stop a straight knee bending backwards and a hip going past straight
+          if (Qc > 0 && c.startsWith('knee_angle')) Qc *= Math.max(0, Math.min(1, s.q[c] / (10 * DEG)));
+          if (Qc > 0 && c.startsWith('hip_flexion')) Qc *= Math.max(0, Math.min(1, (s.q[c] + 5 * DEG) / (10 * DEG)));
+          Q.push(Qc);
+          A.push(mus.map((p, m) => -(P1.len[m] - P0.len[m]) / (2 * EPS) * p.mu.fmax));
+        }
+        const a = solveSO(A, Q, mus.length);
+        if (DEBUG_EFF) (mo._dbg ||= [])[i * 2 + (sd === 'r' ? 0 : 1)] = { Q: Q.map((x) => +x.toFixed(1)), F: forces.map((f) => [f.side, f.body, f.F.toArray().map((x) => +x.toFixed(0)), f.cop.toArray().map((x) => +x.toFixed(3))]),
+          com: s.com.reduce((t, x, b) => t.addScaledVector(x, bodyMass[b]), new THREE.Vector3()).multiplyScalar(1 / bodyMass.reduce((t, x) => t + x, 0)).toArray().map((x) => +x.toFixed(3)),
+          feet: Object.fromEntries(['r', 'l'].map((x) => [x, s.feet[x].map((y) => y.kk + ':' + y.v.x.toFixed(3))])) };
+        mus.forEach((p, m) => { act[idx.get(p)][i] = a[m]; });
+      }
+    }
+    // light smoothing over time (periodic)
+    for (const arr of act) {
+      const c = arr.slice();
+      for (let i = 0; i < NEFF; i++) arr[i] = (c[(i - 1 + NEFF) % NEFF] + 2 * c[i] + c[(i + 1) % NEFF]) / 4;
+    }
+    // colours are relative to the hardest-working moment of this exercise, so light exercises still show
+    // which muscles do the work (the chip shows the absolute percentage)
+    act.peak = Math.max(...act.map((arr) => Math.max(...arr)));
+    return (mo._eff = act);
+  }
+  function effortAt(p) {
+    const eff = P.mo && !P.manual ? P.mo._eff : null;
+    if (!eff) return null;
+    const arr = eff[muscles.indexOf(p)], x = P.phase * NEFF, i = Math.floor(x) % NEFF, f = x - Math.floor(x);
+    return arr[i] * (1 - f) + arr[(i + 1) % NEFF] * f;
+  }
+
+  // colouring: effort (dark = resting, red → yellow = working hard), stretch (blue short – red – yellow long) or plain red
+  let colorMode = store.get('muscleColor2', 'effort');
   const cShort = new THREE.Color(0x2f7bff), cMid = new THREE.Color(0xb8433a), cLong = new THREE.Color(0xffd23a), cPlain = new THREE.Color(0xb8322a);
+  const cIdle = new THREE.Color(0x4b3a3a), cWork = new THREE.Color(0xff3b1f), cMax = new THREE.Color(0xfff06a);
   function recolorMuscles() {
     for (const p of muscles) {
       if (p.override) continue;
-      if (colorMode === 'plain') p.color.copy(cPlain);
+      const e = colorMode === 'effort' ? effortAt(p) : null;
+      p.act = e;
+      if (e !== null) {
+        const r = Math.min(1, e / Math.max(0.08, 0.85 * P.mo._eff.peak));
+        p.color.copy(cIdle).lerp(cWork, Math.min(1, r / 0.5));
+        if (r > 0.5) p.color.lerp(cMax, (r - 0.5) / 0.5);
+      } else if (colorMode === 'plain') p.color.copy(cPlain);
       else {
         const t = Math.max(-1, Math.min(1, (p.len / p.len0 - 1) / 0.15));
         p.color.copy(cMid).lerp(t < 0 ? cShort : cLong, Math.abs(t));
@@ -716,6 +888,7 @@ export async function loadMovement(ctx) {
     P.mo = mo; P.phase = 0; P.manual = false;
     ctx.onMotion?.(mo.id);
     buildProps(mo);
+    if (colorMode === 'effort') computeEffort(mo);
     setPose(mo, 0);
     P.playing = true; P.dirty = true;
     if (mo.view) {                       // sport scenes: frame the athlete together with the props (hoop, ball flight)
@@ -756,6 +929,8 @@ export async function loadMovement(ctx) {
     const scrub = h('input', { type: 'range', min: 0, max: 1, step: 0.001, value: 0, 'aria-label': 'Position 進度' });
     const speeds = [0.25, 0.5, 1].map((s) => h('button', { 'data-s': s }, s + '×'));
     const hl = h('button', {}, '凸顯主要肌群 Highlight key muscles');
+    const modeRow = h('div', { class: 'row-btns' }, ...COLOR_MODES.slice(0, 2).map(([m, l]) => h('button', { 'data-m': m, onclick: () => setColorMode(m) }, l)));
+    const legend = h('div', { class: 'effort-legend' });
     const hudCb = h('input', { type: 'checkbox' });
     hudCb.checked = hudOn;
     hudCb.addEventListener('change', () => { hudOn = hudCb.checked; store.set('hud', hudOn); updateHud(); });
@@ -772,6 +947,7 @@ export async function loadMovement(ctx) {
       list,
       h('div', { class: 'play' }, playBtn, scrub),
       h('div', { class: 'row-btns' }, ...speeds, hl),
+      h('h3', {}, '肌肉顏色 Muscle colour'), modeRow, legend,
       note,
       h('label', { class: 'toggle' }, hudCb, '顯示關節角度 Show joint angles'),
       h('p', { class: 'note' }, '肌肉路徑為簡化直線（未模擬包覆），僅供衛教說明。Muscle paths are straight-line simplifications for explanation only.'));
@@ -783,6 +959,14 @@ export async function loadMovement(ctx) {
       scrub.value = P.phase;
       speeds.forEach((b) => b.classList.toggle('on', parseFloat(b.dataset.s) === P.speed));
       note.textContent = P.mo ? P.mo.note : '選一個動作開始。Choose an exercise to start.';
+      $$('button', modeRow).forEach((b) => b.classList.toggle('on', b.dataset.m === colorMode));
+      const noEff = colorMode === 'effort' && P.mo && P.mo.effort === false;
+      legend.replaceChildren(...(colorMode === 'effort'
+        ? [h('div', { class: 'scale effort' }), h('div', { class: 'scale-l' }, h('span', {}, '休息 Resting'), h('span', {}, '出力 Working'), h('span', {}, '此動作最用力 Hardest in this exercise')),
+          h('p', { class: 'note' }, noEff ? '此動作的踏板力量無法估計，改以拉長／縮短顯示。Pedal forces are unknown for this exercise, so it shows stretch instead.'
+            : P.manual ? '手動調整關節時不計算出力，改以拉長／縮短顯示。Effort is not calculated while you move the joints by hand; showing stretch.'
+              : '以重力、身體加速度與地面反作用力估算每條肌肉的出力（OpenSim 靜態最佳化方法的簡化版），僅供衛教。Estimated from gravity, body accelerations and the floor’s push, with a simplified OpenSim static optimisation; for explanation only.')]
+        : [h('div', { class: 'scale' }), h('div', { class: 'scale-l' }, h('span', {}, '縮短 −15%'), h('span', {}, '站姿長度'), h('span', {}, '拉長 +15%'))]));
     };
   }
 
@@ -824,6 +1008,13 @@ export async function loadMovement(ctx) {
     };
   }
 
+  function setColorMode(m) {
+    colorMode = m;
+    store.set('muscleColor2', m);
+    if (m === 'effort' && P.mo) computeEffort(P.mo);
+    recolorMuscles(); applyAll(); refreshChipInfo(); ui.sync();
+  }
+
   function highlightGroups(groups, side) {
     select(null);
     for (const p of parts.values()) {
@@ -834,8 +1025,7 @@ export async function loadMovement(ctx) {
   }
 
   function musclePane(pane) {
-    const modeBtns = [['stretch', '拉長／縮短 Stretch'], ['plain', '單色 Plain']].map(([m, l]) =>
-      h('button', { 'data-m': m, onclick: () => { colorMode = m; store.set('muscleColor', m); recolorMuscles(); applyAll(); ui.sync(); } }, l));
+    const modeBtns = COLOR_MODES.map(([m, l]) => h('button', { 'data-m': m, onclick: () => setColorMode(m) }, l));
     const fadeBones = h('input', { type: 'checkbox' });
     fadeBones.addEventListener('change', () => { for (const p of parts.values()) if (p.kind === 'bone') p.state = fadeBones.checked ? 'fade' : 'show'; applyAll(); });
     pane.append(h('h3', {}, '顏色 Colour'), h('div', { class: 'row-btns' }, ...modeBtns),
@@ -872,6 +1062,7 @@ export async function loadMovement(ctx) {
     deactivate() { active = false; hud.hidden = true; },
     reset() { reset(); },
     recolor() { recolorMuscles(); },
+    debug: { computeEffort, muscles, P, motions },
     beforePick() { for (const p of muscles) p.meshes[0].computeBoundingSphere(); },
     onFrame(dt) {
       if (P.playing && P.mo) {

@@ -2,12 +2,14 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { zhName } from './zh.js';
-import { BRAIN_PRESETS, BODY_PRESETS, bodyColor } from './presets.js';
+import { BRAIN_PRESETS, BODY_PRESETS, STORIES, bodyColor } from './presets.js';
 import { loadMovement } from './opensim.js';
 import { addConduction } from './conduction.js';
 import { addHeadOverlay } from './headoverlay.js';
 import { addDermatomes } from './dermatome.js';
 import { searchModel } from './search.js';
+import { muscleInfoFor } from './muscleinfo.js';
+import { makeRenderer } from './render.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -45,12 +47,13 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.12;
 controls.screenSpacePanning = true;
 controls.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN };
-scene.add(new THREE.HemisphereLight(0xffffff, 0x404858, 1.6));
-const key = new THREE.DirectionalLight(0xffffff, 1.6);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x404858, 1.15));
+const key = new THREE.DirectionalLight(0xffffff, 1.5);
 key.position.set(0.5, 1, 1);
 camera.add(key);
 scene.add(camera);
 const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
+const R = makeRenderer(THREE, renderer, scene, camera);       // reflections, tone mapping, ambient occlusion
 
 function resize() {
   const r = canvas.parentElement.getBoundingClientRect();
@@ -152,7 +155,11 @@ function frame(box, dir, animate = true) {
   const sph = box.getBoundingSphere(new THREE.Sphere());
   const d = new THREE.Vector3(...(dir || camera.position.clone().sub(controls.target).normalize().toArray())).normalize();
   // fit the 8 box corners to both the horizontal and vertical field of view
-  const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) / 1.25, tanH = tanV * camera.aspect;
+  // a story bar over the bottom of the view: fit the model into the space above it
+  const bar = $('#story'), cr = canvas.getBoundingClientRect();
+  const inset = bar && !bar.hidden && cr.height ? Math.min(0.55, (cr.bottom - bar.getBoundingClientRect().top + 8) / cr.height) : 0;
+  const tan0 = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const tanV = tan0 / 1.25 * (1 - inset), tanH = tan0 / 1.25 * camera.aspect;
   const upHint = Math.abs(d.y) > 0.95 ? new THREE.Vector3(0, 0, -Math.sign(d.y)) : new THREE.Vector3(0, 1, 0);
   const right = new THREE.Vector3().crossVectors(upHint, d).normalize();
   const up = new THREE.Vector3().crossVectors(d, right);
@@ -162,13 +169,14 @@ function frame(box, dir, animate = true) {
     const z = c.dot(d);
     dist = Math.max(dist, Math.abs(c.dot(right)) / tanH + z, Math.abs(c.dot(up)) / tanV + z);
   }
-  const to = sph.center.clone().add(d.multiplyScalar(dist));
-  if (!animate) { camera.position.copy(to); controls.target.copy(sph.center); controls.update(); return; }
+  const centre = sph.center.clone().addScaledVector(up, -inset * dist * tan0);   // model shows in the middle of the free space
+  const to = centre.clone().add(d.multiplyScalar(dist));
+  if (!animate) { camera.position.copy(to); controls.target.copy(centre); controls.update(); return; }
   const p0 = camera.position.clone(), t0 = controls.target.clone(), start = performance.now();
   S.anim = (now) => {
     const k = Math.min(1, (now - start) / 450), e = k * k * (3 - 2 * k);
     camera.position.lerpVectors(p0, to, e);
-    controls.target.lerpVectors(t0, sph.center, e);
+    controls.target.lerpVectors(t0, centre, e);
     if (k >= 1) S.anim = null;
   };
 }
@@ -180,6 +188,7 @@ function select(p, point) {
   // selectAt: the part highlights the tapped spot itself (e.g. a whole dermatome band) instead of glowing
   S.selSpot = !!(p && point && p.selectAt && p.selectAt(point));
   if (!S.selSpot) S.model?.clearSpotHighlight?.();
+  clearAttachments();
   applyAll();
   const chip = $('#chip');
   if (!p) { chip.hidden = true; return; }
@@ -188,6 +197,7 @@ function select(p, point) {
   // infoAt: information about the tapped spot (e.g. which dermatome the skin belongs to)
   $('#chipInfo').textContent = (p.infoAt && point && p.infoAt(point)) || (p.info ? p.info() : '');
   chip.hidden = false;
+  if (p.musInfo) showAttachments(p);
   const row = $(`.tree .row[data-pid="${CSS.escape(p.pid)}"]`);
   $$('.tree .row.sel').forEach((r) => r.classList.remove('sel'));
   if (row) row.classList.add('sel');
@@ -219,7 +229,13 @@ function setHash(v) {
 }
 // opens "#model/view" (from a QR code, a bookmark or the rehab programme); false if it names no model here
 async function openLink(hash) {
-  const [model, view] = decodeURIComponent((hash || '').replace(/^#/, '')).split('/');
+  const [model, view, step] = decodeURIComponent((hash || '').replace(/^#/, '')).split('/');
+  const st = STORIES.find((x) => x.id === view);
+  if (st && LOADERS[model]) {                       // a story, at a step: #body/story-disc/3
+    if (S.model?.id !== model) await switchModel(model);
+    if (S.model?.id === model) { if (phonePortrait.matches) setPanelClosed(true, false); startStory(st, (parseInt(step, 10) || 1) - 1); }
+    return true;
+  }
   if (!LOADERS[model] || !$(`#models [data-model="${model}"]`)) return false;
   if (S.model?.id !== model) await switchModel(model);
   if (!view || S.model?.id !== model) return true;
@@ -294,6 +310,86 @@ function addLesions(list, m) {
   }
 }
 
+// ------------------------------------------------------------------ muscle origin & insertion dots
+// Green = where the muscle starts (origin), blue = where it ends (insertion): the muscle surface where it
+// meets the named bone. Where a tendon bridges the gap (e.g. the Achilles), the dot sits on the bone.
+const attachGroup = new THREE.Group();
+scene.add(attachGroup);
+const attachMat = { o: new THREE.MeshBasicMaterial({ color: 0x2fd27a, depthTest: false, transparent: true, opacity: 0.9 }),
+  i: new THREE.MeshBasicMaterial({ color: 0x3aa0ff, depthTest: false, transparent: true, opacity: 0.9 }) };
+function clearAttachments() {
+  attachGroup.clear();
+  S.pins.filter((x) => x.attach).forEach((x) => x.el.remove());
+  S.pins = S.pins.filter((x) => !x.attach);
+}
+function sampleVerts(meshes, max, box) {
+  const out = [], v = new THREE.Vector3();
+  let total = 0;
+  for (const m of meshes) total += m.geometry.attributes.position.count;
+  const step = Math.max(1, Math.floor(total / max));
+  for (const m of meshes) {
+    const pos = m.geometry.attributes.position;
+    m.updateMatrixWorld();
+    for (let i = 0; i < pos.count; i += step) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld);
+      if (!box || box.containsPoint(v)) out.push(v.clone());
+    }
+  }
+  return out;
+}
+function attachPoint(mus, boneParts) {
+  const mb = new THREE.Box3();
+  mus.meshes.forEach((x) => mb.expandByObject(x));
+  const near = mb.clone().expandByScalar(0.06);
+  const mv = sampleVerts(mus.meshes, 1500);
+  let best = null;
+  for (const b of boneParts) {
+    let bv = sampleVerts(b.meshes, 5000, near);
+    if (!bv.length) bv = sampleVerts(b.meshes, 3000);      // long tendon (e.g. Achilles): bone is far from the muscle
+    if (!bv.length) continue;
+    // closest approach between the muscle and this bone
+    let dmin = Infinity, pm = null, pb = null;
+    for (const a of mv) for (const c of bv) { const d = a.distanceToSquared(c); if (d < dmin) { dmin = d; pm = a; pb = c; } }
+    if (!best || dmin < best.d) best = { d: dmin, pm, pb, mv, bv };
+  }
+  if (!best) return null;
+  const d = Math.sqrt(best.d);
+  if (d > 0.015) return best.pb;                          // tendon in between: mark the bone
+  // the patch of muscle surface touching the bone (within a few mm of the closest approach)
+  const lim = (d + 0.006) ** 2, c = new THREE.Vector3();
+  let n = 0;
+  for (const a of best.mv) {
+    let near2 = Infinity;
+    for (const x of best.bv) { const dd = a.distanceToSquared(x); if (dd < near2) near2 = dd; if (near2 < lim) break; }
+    if (near2 < lim) { c.add(a); n++; }
+  }
+  return n ? c.multiplyScalar(1 / n) : best.pm;
+}
+function showAttachments(p) {
+  const info = p.musInfo, side = (p.en.match(/\((left|right)\)$/) || [])[1];
+  const parts = [...S.model.parts.values()];
+  const findBone = (b) => parts.find((q) => q.en === (side ? `${b} (${side})` : b)) || parts.find((q) => q.en === b);
+  for (const k of ['o', 'i']) {
+    const bones = info[k].bones.map(findBone).filter(Boolean);
+    const pt = bones.length && attachPoint(p, bones);
+    if (!pt) continue;
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(0.006, 20, 14), attachMat[k]);
+    ball.position.copy(pt);
+    ball.renderOrder = 11;
+    attachGroup.add(ball);
+    const el = h('div', { class: 'pin attach ' + k }, k === 'o' ? `起點 Origin：${info[k].zh}` : `止點 Insertion：${info[k].zh}`);
+    $('#pins').append(el);
+    S.pins.push({ p, mesh: ball, local: new THREE.Vector3(), el, model: S.model, attach: true });
+  }
+}
+function musInfoText(info) {
+  const lines = [`作用 Action：${info.act[0]}。${info.act[1]}.`,
+    `起點 Origin：${info.o.zh}（${info.o.en}） → 止點 Insertion：${info.i.zh}（${info.i.en}）`,
+    `神經 Nerve：${info.nerve}`];
+  if (info.tip) lines.push(`💡 ${info.tip[0]}。${info.tip[1]}.`);
+  return lines.join('\n');
+}
+
 // ------------------------------------------------------------------ drawing pen (circle the spot from today's report)
 const ink = $('#ink');
 let inkOn = false, inkLast = null;
@@ -337,7 +433,7 @@ function setPresent(on) {
 }
 function updateCaption() {
   const c = $('#caption');
-  const on = document.body.classList.contains('present') && activePreset;
+  const on = document.body.classList.contains('present') && activePreset && !story;
   c.hidden = !on;
   if (!on) return;
   $('#captionTitle').textContent = `${activePreset.zh} ${activePreset.en}`;
@@ -440,12 +536,13 @@ $('#tools').addEventListener('click', (e) => {
   if (t === 'showall') { setStates(() => 'show'); for (const p of S.model.parts.values()) p.color.copy(p.base); S.model.recolor?.(); clearPresetUI(); applyAll(); }
   if (t === 'xray') { S.xray = !S.xray; e.target.closest('button').classList.toggle('on', S.xray); applyAll(); }
   if (t === 'cut') setCut((S.cut + 1) % CUTS.length);
-  if (t === 'unpin') { clearPins(); clearLesions(); }
+  if (t === 'unpin') { clearPins(); clearLesions(); clearAttachments(); }
   if (t === 'labels') setAutoLabels(!S.autoLabels);
   if (t === 'share') openShare();
   if (t === 'pen') setInk(!inkOn);
   if (t === 'present') setPresent(!document.body.classList.contains('present'));
   if (t === 'snap') snapshot();
+  if (t === 'hq') { R.setAO(!R.ao); store.set('hq', R.ao); syncHQ(); }
   if (t === 'search') openSearch(!!$('#search').hidden);
 });
 
@@ -516,7 +613,7 @@ function resetView() {
 }
 
 function snapshot() {
-  renderer.render(scene, camera);
+  R.render(controls.target);
   // the saved picture includes anything drawn with the pen
   const out = document.createElement('canvas');
   out.width = canvas.width; out.height = canvas.height;
@@ -565,6 +662,10 @@ function setAutoLabels(on) {
   store.set('autoLabels', on);
 }
 setAutoLabels(store.get('autoLabels', LABELS_DEFAULT));
+// soft shadows in creases (ambient occlusion): on unless switched off here or too slow on this device
+function syncHQ() { $('[data-tool="hq"]').classList.toggle('on', R.ao); }
+R.setAO(store.get('hq', true));
+syncHQ();
 $('#credit').addEventListener('click', () => $('#credit').classList.toggle('open'));
 // opened from the Rehab Games menu (home-screen app has no back button): show a way back
 try {
@@ -593,7 +694,56 @@ function showTab(id) {
 
 // presets pane ---------------------------------------------------------
 let activePreset = null;
+// ------------------------------------------------------------------ step-by-step stories
+let story = null;                                   // { s: story, i: step index }
+const findPreset = (id) => BODY_PRESETS.flatMap((g) => g.items).find((x) => x.id === id);
+function startStory(s, step = 0) {
+  story = { s, i: 0 };
+  $$('.presets button.on').forEach((x) => x.classList.remove('on'));
+  $(`.presets button[data-id="${CSS.escape(s.id)}"]`)?.classList.add('on');
+  showStep(Math.max(0, Math.min(s.steps.length - 1, step)));
+}
+function showStep(i) {
+  const s = story.s, st = s.steps[i];
+  story.i = i;
+  const base = findPreset(st.p) || { show: ['.'] };
+  const it = { ...base, ...(st.set || {}), zh: st.zh, en: st.en, note: base.note };
+  const bar = $('#story');                          // the bar first, so the camera framing leaves room for it
+  bar.replaceChildren(
+    h('div', { class: 'story-top' }, h('span', { class: 'story-name' }, `${s.zh} ${s.en}`),
+      h('span', { class: 'dots' }, s.steps.map((_, k) => h('i', { class: k === i ? 'on' : '', onclick: () => showStep(k) }))),
+      h('button', { class: 'icon', 'aria-label': 'End story 結束', onclick: endStory }, '✕')),
+    h('b', {}, `${i + 1}. ${st.zh} `, h('small', {}, st.en)),
+    h('p', {}, st.say[0]), h('p', { class: 'en' }, st.say[1]),
+    h('div', { class: 'row-btns' },
+      h('button', { disabled: i === 0, onclick: () => showStep(i - 1) }, '◀ 上一步 Back'),
+      i < s.steps.length - 1
+        ? h('button', { class: 'primary', onclick: () => showStep(i + 1) }, '下一步 Next ▶')
+        : h('button', { class: 'primary', onclick: endStory }, '完成 Done ✓')));
+  bar.hidden = false;
+  document.body.classList.add('story');
+  const noteEl = $('#panes .preset-note') || h('div');
+  applyPreset(it, noteEl);
+  if (st.select) {
+    const p = [...S.model.parts.values()].find((q) => q.en === st.select);
+    // the story text explains it: keep the origin/insertion dots, skip the info card that would cover the model
+    if (p) { if (p.state === 'hide') { p.state = 'show'; applyAll(); } select(p); $('#chip').hidden = true; }
+  }
+  setHash(`${S.model.id}/${s.id}/${i + 1}`);
+  setSheetTitle(`${s.zh} ${s.en} · ${i + 1}/${s.steps.length}`);
+  updateCaption();
+}
+function endStory() {
+  if (!story) return;
+  story = null;
+  $('#story').hidden = true;
+  document.body.classList.remove('story');
+  $$('.presets.stories button.on').forEach((x) => x.classList.remove('on'));
+  updateCaption();
+}
+
 function clearPresetUI() {
+  endStory();
   activePreset = null;
   setSheetTitle(null);
   clearLesions();
@@ -609,6 +759,18 @@ function presetPane(groups) {
   return (pane) => {
     pane.append(h('p', { class: 'note' }, '點選構造可查看名稱、隔離或加標籤。Tap a structure to name, isolate or pin it.'));
     const note = h('div', { class: 'preset-note' });
+    if (groups === BODY_PRESETS) {                   // step-by-step stories first: the quickest way through a consult
+      const grid = h('div', { class: 'presets stories' });
+      for (const s of STORIES) {
+        grid.append(h('button', { 'data-id': s.id, onclick: () => { if (phonePortrait.matches) setPanelClosed(true, false); startStory(s); } },
+          '▶ ' + s.zh, h('small', {}, `${s.en} · ${s.steps.length} 步 steps`)));
+      }
+      const key = `open.${S.model?.id || 'x'}.stories`;
+      const det = h('details', { class: 'preset-group', open: store.get(key, true) },
+        h('summary', {}, h('h4', {}, '衛教故事 Step-by-step stories', h('span', { class: 'count' }, ` ${STORIES.length}`))), grid);
+      det.addEventListener('toggle', () => store.set(key, det.open));
+      pane.append(det);
+    }
     for (const g of groups) {
       const grid = h('div', { class: 'presets' });
       // collapsible group: closed until tapped; the device remembers which groups were open
@@ -619,6 +781,7 @@ function presetPane(groups) {
       for (const it of g.items) {
         // the note appears right under the group that was tapped, so it is visible on phones
         const b = h('button', { 'data-id': it.id, onclick: () => {
+          endStory();
           grid.after(note);
           setHash(`${S.model.id}/${it.id}`);
           setSheetTitle(`${it.zh} ${it.en} · 說明 Notes`);
@@ -662,6 +825,10 @@ function applyPreset(it, noteEl) {
       : ghostHit.has(p) ? 'fade'
       : it.context ? (it.context.includes(m.pathOf(p)[0]) ? 'fade' : 'hide')
         : (it.fade ? 'fade' : 'hide');
+    // `skinGhost`: the skin (without hair) see-through over the organ, e.g. referred-pain maps
+    if (it.skinGhost && !hit.has(p) && m.pathOf(p)[0] === 'Regions of human body' && !/hair|eyelash/i.test(m.pathOf(p).join('/'))) {
+      p.state = 'fade'; p.fadeOpacity = it.skinGhost;
+    }
     p.color.copy(p.base);
     if (it.color && hit.has(p)) {
       const path = m.pathOf(p).join(' / ');
@@ -685,6 +852,13 @@ function applyPreset(it, noteEl) {
     box = new THREE.Box3();
     for (const p of focusHit) p.meshes.forEach((x) => box.expandByObject(x));
     box.expandByScalar(box.getSize(new THREE.Vector3()).length() * 0.25);
+  } else if (it.skinGhost) {                       // the see-through body, optionally only a height band of it (0 = feet, 1 = head)
+    box = new THREE.Box3();
+    for (const p of m.parts.values()) if (p.state === 'fade' && p.fadeOpacity === it.skinGhost) p.meshes.forEach((x) => box.expandByObject(x));
+    if (it.frameY) {
+      const y0 = box.min.y, H = box.max.y - y0;
+      box.min.y = y0 + H * it.frameY[0]; box.max.y = y0 + H * it.frameY[1];
+    }
   } else if (it.frame === 'ghost' && ghostHit.size) {     // frame the see-through organ (e.g. the whole heart)
     box = new THREE.Box3();
     for (const p of ghostHit) p.meshes.forEach((x) => box.expandByObject(x));
@@ -697,6 +871,7 @@ function applyPreset(it, noteEl) {
   noteEl.replaceChildren();
   if (it.note) noteEl.append(h('div', {}, it.note));
   if (it.color) noteEl.append(h('div', { class: 'legend' }, it.color.filter((c) => c[2]).map(([, col, lab]) => h('span', {}, h('i', { style: `background:${col}` }), lab))));
+  if (it.legend) noteEl.append(h('div', { class: 'legend' }, it.legend.map(([col, lab]) => h('span', {}, h('i', { style: `background:${col}` }), lab))));
   if (it.ekg) noteEl.append(h('div', { class: 'ekg' }, h('b', {}, '心電圖 EKG：'), it.ekg));
   if (it.lesions) noteEl.append(h('div', { class: 'review' }, '紅色圓點為病灶示意位置，實際位置依個人影像為準。Red dots show a typical lesion site; the patient’s own images decide.'));
   noteEl.append(h('div', { class: 'review' }, it.reviewed ? `✓ 臨床審閱 Clinically reviewed: ${it.reviewed}` : '內容尚待臨床審閱 Not yet clinically reviewed'));
@@ -712,7 +887,7 @@ function applyPreset(it, noteEl) {
   }
   if (it.lesions) addLesions(it.lesions, m);
   m.setRhythm?.(it.rhythm || null);
-  m.setDermatome?.(!!it.dermatome);
+  m.setDermatome?.(it.dermatome ? 'derm' : it.skinMap || null);
   applyAll();
   updateCaption();
 }
@@ -841,6 +1016,14 @@ async function loadTreeModel(id, jsonUrl, presets, defaultView, colorFn) {
       if (c) { p.base.set(c); p.color.set(c); }
     }
   }
+  // surface finish by tissue: wet organs and vessels a little glossy, bone and skin matt
+  const FINISH = { 'Skeletal system': 0.72, Joints: 0.5, 'Muscular system': 0.5, 'Cardiovascular system': 0.32, 'Visceral systems': 0.3,
+    'Lymphoid organs': 0.35, 'Regions of human body': 0.62 };
+  for (const p of parts.values()) {
+    const top = (paths.get(p) || [''])[0];
+    const r = FINISH[top] ?? (/^Nervous/.test(top) ? 0.45 : null);
+    if (r !== null) for (const x of p.meshes) x.material.roughness = r;
+  }
   const model = {
     id, root, parts, tree, credit: meta.credit, defaultView,
     pathOf: (p) => paths.get(p) || [p.en],
@@ -864,6 +1047,11 @@ const LOADERS = {
   body: async () => {
     const m = await loadTreeModel('body', 'data/body.json', BODY_PRESETS, 'front', bodyColor);
     addHeadOverlay(m, { THREE, makePart });
+    for (const p of m.parts.values()) {
+      if (m.pathOf(p)[0] !== 'Muscular system') continue;
+      const info = muscleInfoFor(p.en);
+      if (info) { p.musInfo = info; p.info = () => musInfoText(info); }
+    }
     const derm = addDermatomes(m, { THREE });
     if (derm) { m.setDermatome = (on) => derm.set(on); m.clearSpotHighlight = () => derm.highlight(null); }
     const cond = addConduction(m, { THREE, makePart });
@@ -940,12 +1128,13 @@ renderer.setAnimationLoop((now) => {
   if (S.anim) S.anim(performance.now());
   controls.update();
   if (S.model?.onFrame) S.model.onFrame(dt);
-  renderer.render(scene, camera);
+  R.render(controls.target);
+  if ($('#loading').hidden && R.watch(dt)) syncHQ();   // too slow on this device: shading turns itself off (this visit only)
   if (S.pins.length) updatePins();
 });
 
 resize();
-window.__anatomy = { S, camera, controls, visibleBox };   // for debugging in the browser console
+window.__anatomy = { S, camera, controls, visibleBox, select, R };   // for debugging in the browser console
 // a link like #body/cufftear opens that view; otherwise the last model used on this device
 openLink(location.hash).then((ok) => {
   if (ok) return;

@@ -284,59 +284,245 @@ export function addDermatomes(model, { THREE }) {
     return t;
   }
 
+  // ---------------------------------------------------------------- peripheral nerve territories
+  // Which named cutaneous nerve supplies the skin (as in the usual peripheral-nerve charts): differs from
+  // the dermatomes because each limb nerve carries fibres from several roots. Same landmarks as above.
+  const calc = { right: ctr('Calcaneus (right)'), left: ctr('Calcaneus (left)') };
+  const fingers = {};
+  for (const s of ['right', 'left']) {
+    fingers[s] = ['first', 'second', 'third', 'fourth', 'fifth'].map((o) => {
+      const O2 = o[0].toUpperCase() + o.slice(1);
+      return [`${O2} metacarpal bone (${s})`, ...['Proximal', 'Middle', 'Distal'].map((ph) => `${ph} phalanx of ${o} finger of hand (${s})`)]
+        .map((nm, j) => ({ c: ctr(nm), j })).filter((b) => b.c);
+    });
+  }
+  function classifyNerve(p, part) {
+    const path = model.pathOf(part).join(' / ');
+    const n = part.en;
+    const side = /\(left\)/.test(n) || /\(left\)/.test(path) ? 'left' : 'right';
+    const S = L[side];
+    if (/Regions of head/.test(path)) {
+      const k = classify(p, part);
+      return k[0] === 'V' ? k : /Occipital|Parietal/.test(n) ? 'GON' : 'CP';
+    }
+    if (/Regions of neck/.test(path)) {
+      if (/supraclavicular/i.test(n)) return 'SCL';
+      if (p.z < zc - 0.02) return vert.C4 && p.y > vert.C4.y ? 'GON' : 'IC';     // back of the neck: dorsal rami
+      return 'CP';
+    }
+    if (/Regions of upper limb/.test(path)) {
+      if (/Deltoid/.test(n)) return 'AX';
+      if (/Regions of hand/.test(path)) {
+        const F = fingers[side];
+        let fi = 0, seg = 0, bd = 1e9;
+        F.forEach((bones, i) => bones.forEach((b) => { const d = p.distanceToSquared(b.c); if (d < bd) { bd = d; fi = i; seg = b.j; } }));
+        // palm faces forward in the anatomical position
+        const near = F[fi].find((b) => b.j === seg);
+        const palmar = /Palm/.test(n) ? true : /Dorsum|Dorsal/.test(n) ? false : near ? p.z > near.c.z : true;
+        // the ring finger is split down the middle: thumb side median (palm) / radial (back), little-finger side ulnar
+        const ringRadial = () => {
+          const a = F[2].find((b) => b.j === seg) || F[2][0], b = F[4].find((x) => x.j === seg) || F[4][0];
+          return a && b ? p.distanceToSquared(a.c) < p.distanceToSquared(b.c) : true;
+        };
+        if (fi === 4 || (fi === 3 && !ringRadial())) return 'ULN';
+        if (palmar) return 'MED';
+        // back of the hand: radial nerve, except the ends of the thumb-side fingers (median)
+        if (fi >= 1 && seg >= 2) return 'MED';
+        if (fi === 0 && seg === 3) return 'MED';
+        return 'RAD';
+      }
+      if (S.hum && p.y > S.hum.b.y + 0.01) {
+        const f = frac(p, S.hum), th = around(p, at(S.hum, f), outward(p));
+        if (th > 75 || th < -150) return 'MCA';
+        if (th < -20) return 'RAD';
+        return f < 0.45 ? 'AX' : 'RAD';
+      }
+      if (S.rad && S.uln) {
+        const f = frac(p, S.rad), r = at(S.rad, f), u = at(S.uln, frac(p, S.uln));
+        const th = around(p, r.clone().add(u).multiplyScalar(0.5), r.clone().sub(u));
+        if (th > 90 || th < -140) return 'MCF';
+        if (th < -30) return 'RAD';
+        return 'MC';
+      }
+      return 'MC';
+    }
+    if (/Regions of lower limb/.test(path)) {
+      if (/Gluteal/.test(n)) return 'CLU';
+      if (/Medial malleolus|Medial retromalleolar|Medial border of foot/.test(n)) return 'SAPH';
+      if (/Lateral malleolus|Lateral retromalleolar|Lateral border of foot/.test(n)) return 'SUR';
+      if (/Heel/.test(n)) return 'TIB';
+      const foot = /Regions of foot|Hallucial/.test(path + n);
+      if (!foot && S.fem && S.tib && p.y > S.tib.a.y) {
+        const f = frac(p, S.fem), th = around(p, at(S.fem, f), outward(p));
+        if (f < 0.1 && th > 40 && th < 170) return 'IIG';
+        if (th < -160 || th > 140) return f > 0.1 && f < 0.6 ? 'OBT' : 'FEM';
+        if (th < -50) return 'PFC';
+        if (th < 50) return f < 0.85 ? 'LFC' : 'LSC';
+        return 'FEM';
+      }
+      if (!foot && S.tib && S.fib && p.y > Math.min(S.tib.b.y, S.fib.b.y)) {
+        const f = frac(p, S.tib), t = at(S.tib, f), b = at(S.fib, frac(p, S.fib));
+        const th = around(p, t.clone().add(b).multiplyScalar(0.5), b.clone().sub(t));
+        if (th > 110 || th < -150) return 'SAPH';
+        if (th >= -20) return f < 0.33 ? 'LSC' : 'SFN';
+        if (f < 0.45) return th < -90 ? 'PFC' : 'LSC';
+        return 'SUR';
+      }
+      if (foot && S.mt1 && S.mt5) {
+        const u = across(p, S.mt5, S.mt1);
+        const heel = calc[side];
+        const fwd = heel ? S.mt1.clone().add(S.mt5).multiplyScalar(0.5).sub(heel).setY(0).normalize() : FRONT;
+        const along = p.clone().sub(S.mt1).dot(fwd);                     // + beyond the middle of the 1st metatarsal
+        if (/Sole|arch|Plantar/.test(path + n)) {
+          if (heel && p.clone().sub(heel).dot(fwd) < 0.035) return 'TIB';
+          return u > 0.35 ? 'MPL' : 'LPL';
+        }
+        if (u > 1.05) return 'SAPH';
+        if (u < 0) return 'SUR';
+        if (u > 0.6 && along > 0.02) return 'DFN';                        // first web space
+        return 'SFN';
+      }
+      return 'FEM';
+    }
+    if (/Anal region|Urogenital/.test(n)) return 'PUD';
+    if (/Sacral region/.test(n)) return 'CLU';
+    const k = classify(p, part);
+    if (k === 'C4') return 'SCL';
+    if (k === 'L1' && p.z > zc) return 'IIG';
+    return 'IC';
+  }
+
+  // ---------------------------------------------------------------- referred pain (visceral pain felt on the skin)
+  // An organ's pain is felt in the dermatomes of the spinal levels its sensory nerves enter (and the
+  // diaphragm's, C3–C5, at the shoulder tip). 2 = where it is usually felt, 1 = where it may spread.
+  const leftSign = (() => { const a = ctr('Humerus (left)'); return a && a.x < x0 ? -1 : 1; })();
+  const lvl = (k) => LEVELS.indexOf(k);
+  const inR = (k, a, b) => lvl(k) >= lvl(a) && lvl(k) <= lvl(b);
+  const REFERRED = {
+    heart: (q) => (q.trunk && q.front && inR(q.k, 'T1', 'T4') && (q.left || q.lat < 0.06) ? 2
+      : (q.arm && q.left && inR(q.k, 'C8', 'T2')) || (q.left && q.trunk && !q.front && inR(q.k, 'T2', 'T5') && q.lat < 0.12)
+        || (q.left && (q.k === 'V3' || (q.neck && q.front))) ? 1 : 0),
+    diaphragm: (q) => (q.k === 'C4' && q.lat > 0.09 ? 2 : (q.k === 'C4' || (q.neck && q.k === 'C3')) ? 1 : 0),
+    gallbladder: (q) => (q.trunk && q.front && !q.left && inR(q.k, 'T6', 'T9') && q.lat < 0.16 ? 2
+      : (q.trunk && !q.front && !q.left && inR(q.k, 'T6', 'T9')) || (!q.left && q.k === 'C4' && q.lat > 0.09) ? 1 : 0),
+    stomach: (q) => (q.trunk && q.front && inR(q.k, 'T6', 'T9') && q.lat < 0.08 ? 2 : q.trunk && !q.front && inR(q.k, 'T6', 'T9') && q.lat < 0.06 ? 1 : 0),
+    pancreas: (q) => (q.trunk && q.front && inR(q.k, 'T6', 'T10') && q.lat < 0.1 ? 2 : q.trunk && !q.front && inR(q.k, 'T7', 'T10') && q.lat < 0.14 ? 1 : 0),
+    appendix: (q) => (q.trunk && q.front && !q.left && inR(q.k, 'T11', 'L1') && q.lat > 0.03 && q.lat < 0.15 ? 2
+      : q.trunk && q.front && q.k === 'T10' && q.lat < 0.06 ? 1 : 0),
+    kidney: (q) => (q.trunk && !q.left && inR(q.k, 'T10', 'L1') && (!q.front || q.lat > 0.12) ? 2
+      : (!q.left && q.front && (q.k === 'L1' || q.k === 'T12') && q.lat < 0.12) || (!q.left && q.leg && q.k === 'L1') ? 1 : 0),
+  };
+  const zoneOf = (id, p, part, k) => {
+    const path = model.pathOf(part).join(' / ');
+    const q = { k, front: p.z > zc, lat: Math.abs(p.x - x0), left: (p.x - x0) * leftSign > 0,
+      trunk: !/Regions of (head|neck|upper limb|lower limb)/.test(path), arm: /Regions of upper limb/.test(path),
+      leg: /Regions of lower limb/.test(path), neck: /Regions of neck/.test(path) };
+    return REFERRED[id] ? REFERRED[id](q) : 0;
+  };
+
   // ---------------------------------------------------------------- vertex colours
   const pal = palette(THREE);
   const SKIN = new THREE.Color('#e7c3a6');
-  const painted = [];                            // { attr, base, lv } per skin mesh
+  const nPal = {};
+  NERVE_KEYS.forEach((k, i) => { nPal[k] = new THREE.Color(NERVES[k][2]); });
+  const ZONE = [SKIN, new THREE.Color('#ffa340'), new THREE.Color('#ff2020')];
+  const painted = [];                            // per skin mesh: { attr, part, pos (world), lv, nv }
   for (const part of skin) {
     for (const m of part.meshes) {
       const pos = m.geometry.attributes.position, n = pos.count;
-      const col = new Float32Array(n * 3), lv = new Int8Array(n), v = new V();
+      const lv = new Int8Array(n), nv = new Int8Array(n), wp = new Float32Array(n * 3), v = new V();
       for (let i = 0; i < n; i++) {
         v.set(pos.getX(i), pos.getY(i), pos.getZ(i)).applyMatrix4(m.matrixWorld);
-        const k = classify(v, part);
-        lv[i] = LEVELS.indexOf(k);
-        const c = pal[k] || SKIN;
-        col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+        wp[i * 3] = v.x; wp[i * 3 + 1] = v.y; wp[i * 3 + 2] = v.z;
+        lv[i] = LEVELS.indexOf(classify(v, part));
+        nv[i] = NERVE_KEYS.indexOf(classifyNerve(v, part));
       }
-      const attr = new THREE.BufferAttribute(col.slice(), 3);
+      const attr = new THREE.BufferAttribute(new Float32Array(n * 3), 3);
       m.geometry.setAttribute('color', attr);
-      painted.push({ attr, base: col, lv });
+      painted.push({ attr, part, wp, lv, nv, base: new Float32Array(n * 3) });
     }
     part.base.copy(SKIN); part.color.copy(SKIN);
-    part.infoAt = (point) => (on ? `皮節 Dermatome：${levelName(classify(point, part))}` : '');
-    // Tapping the skin highlights the whole dermatome band (across every skin patch), not the patch.
-    part.selectAt = (point) => { if (!on) return false; highlight(classify(point, part)); return true; };
+    part.infoAt = (point) => {
+      if (mode === 'derm') return `皮節 Dermatome：${levelName(classify(point, part))}`;
+      if (mode && mode.startsWith('nerve')) return `周邊神經 Cutaneous nerve：${nerveName(classifyNerve(point, part))}`;
+      if (mode && mode.startsWith('ref:')) return ['', '可能延伸區 May spread here', '常見疼痛區 Usually felt here'][zoneOf(mode.slice(4), point, part, classify(point, part))];
+      return '';
+    };
+    // Tapping the skin highlights the whole band / nerve territory (across every skin patch), not the patch.
+    part.selectAt = (point) => {
+      if (mode === 'derm') { highlight(classify(point, part)); return true; }
+      if (mode === 'nerve') { highlight(classifyNerve(point, part)); return true; }
+      return false;
+    };
+  }
+  // base colours for a mode: 'derm', 'nerve', 'nerve:MED' (one nerve), 'ref:heart' (referred pain)
+  function paint(m) {
+    const one = m && m.startsWith('nerve:') ? NERVE_KEYS.indexOf(m.slice(6)) : -1;
+    const ref = m && m.startsWith('ref:') ? m.slice(4) : null;
+    for (const P of painted) {
+      const b = P.base, v = new V();
+      for (let i = 0; i < P.lv.length; i++) {
+        let c = SKIN;
+        if (m === 'derm') c = pal[LEVELS[P.lv[i]]] || SKIN;
+        else if (m === 'nerve') c = nPal[NERVE_KEYS[P.nv[i]]] || SKIN;
+        else if (one >= 0) c = P.nv[i] === one ? nPal[NERVE_KEYS[one]] : SKIN;
+        else if (ref) { v.set(P.wp[i * 3], P.wp[i * 3 + 1], P.wp[i * 3 + 2]); c = ZONE[zoneOf(ref, v, P.part, LEVELS[P.lv[i]])]; }
+        b[i * 3] = c.r; b[i * 3 + 1] = c.g; b[i * 3 + 2] = c.b;
+      }
+    }
   }
   let lit = null;
-  function highlight(key) {
-    const idx = key ? LEVELS.indexOf(key) : -1;
-    if (idx === lit) return;
+  function highlight(key, force = false) {
+    const keys = mode === 'nerve' ? NERVE_KEYS : LEVELS;
+    const idx = key ? keys.indexOf(key) : -1;
+    if (!force && (idx < 0 ? null : idx) === lit) return;
     lit = idx < 0 ? null : idx;
-    for (const { attr, base, lv } of painted) {
-      const a = attr.array;
-      for (let i = 0; i < lv.length; i++) {
+    for (const { attr, base, lv, nv } of painted) {
+      const a = attr.array, ids = mode === 'nerve' ? nv : lv;
+      for (let i = 0; i < ids.length; i++) {
         const j = i * 3;
         if (lit === null) { a[j] = base[j]; a[j + 1] = base[j + 1]; a[j + 2] = base[j + 2]; }
-        else if (lv[i] === lit) {                                        // the band: brighter, toward white
+        else if (ids[i] === lit) {                                       // the band: brighter, toward white
           a[j] = base[j] + (1 - base[j]) * 0.55; a[j + 1] = base[j + 1] + (1 - base[j + 1]) * 0.55; a[j + 2] = base[j + 2] + (1 - base[j + 2]) * 0.55;
         } else { a[j] = base[j] * 0.35; a[j + 1] = base[j + 1] * 0.35; a[j + 2] = base[j + 2] * 0.35; }  // everything else dimmed
       }
       attr.needsUpdate = true;
     }
   }
-  let on = false;
+  let mode = null;
   return {
     palette: pal,
-    highlight,
+    highlight: (k) => { if (mode) highlight(k); },
+    // true / 'derm' = dermatomes, 'nerve' = peripheral nerves, 'nerve:KEY' = one nerve, 'ref:ID' = referred pain, falsy = plain skin
     set(state) {
-      on = !!state;
-      if (!on) highlight(null);
+      const m = state === true ? 'derm' : state || null;
+      if (m !== mode) { mode = m; if (m) paint(m); }
+      if (m) highlight(null, true);
+      lit = null;
       for (const part of skin) {
-        for (const m of part.meshes) { m.material.vertexColors = on; m.material.needsUpdate = true; }
-        part.color.set(on ? 0xffffff : SKIN); part.base.copy(part.color);
+        for (const mm of part.meshes) { mm.material.vertexColors = !!m; mm.material.needsUpdate = true; }
+        part.color.set(m ? 0xffffff : SKIN); part.base.copy(part.color);
       }
     },
-    isOn: () => on,
+    isOn: () => !!mode,
   };
 }
+
+// cutaneous nerves: key -> [中文, English, colour]
+export const NERVES = {
+  V1: ['三叉神經眼支', 'Trigeminal V1 (ophthalmic)', '#7e57c2'], V2: ['三叉神經上頜支', 'Trigeminal V2 (maxillary)', '#26a69a'], V3: ['三叉神經下頜支', 'Trigeminal V3 (mandibular)', '#ef6c00'],
+  GON: ['枕大神經', 'Greater occipital nerve', '#8d6e63'], CP: ['頸神經叢（耳大、頸橫神經）', 'Cervical plexus (great auricular, transverse cervical)', '#9ccc65'],
+  SCL: ['鎖骨上神經', 'Supraclavicular nerves', '#4dd0e1'], IC: ['肋間神經與脊神經背側支（節段分布）', 'Intercostal nerves & dorsal rami (segmental)', '#cfc4b8'],
+  AX: ['腋神經', 'Axillary nerve', '#ffca28'], RAD: ['橈神經', 'Radial nerve', '#42a5f5'], MC: ['肌皮神經（前臂外側皮神經）', 'Musculocutaneous (lateral cutaneous nerve of forearm)', '#66bb6a'],
+  MCA: ['臂內側皮神經、肋間臂神經', 'Medial cutaneous nerve of arm / intercostobrachial', '#f48fb1'], MCF: ['前臂內側皮神經', 'Medial cutaneous nerve of forearm', '#ab47bc'],
+  MED: ['正中神經', 'Median nerve', '#e53935'], ULN: ['尺神經', 'Ulnar nerve', '#3949ab'],
+  IIG: ['髂腹下、髂腹股溝、生殖股神經', 'Iliohypogastric, ilioinguinal & genitofemoral nerves', '#80cbc4'],
+  LFC: ['股外側皮神經', 'Lateral femoral cutaneous nerve', '#ffb300'], FEM: ['股神經（前皮支）', 'Femoral nerve (anterior cutaneous branches)', '#43a047'],
+  OBT: ['閉孔神經', 'Obturator nerve', '#8e24aa'], PFC: ['股後皮神經', 'Posterior femoral cutaneous nerve', '#6d4c41'],
+  SAPH: ['隱神經（股神經分支）', 'Saphenous nerve (femoral)', '#00acc1'], LSC: ['腓腸外側皮神經（腓總神經）', 'Lateral sural cutaneous nerve (common fibular)', '#c0ca33'],
+  SFN: ['腓淺神經', 'Superficial fibular nerve', '#fb8c00'], DFN: ['腓深神經', 'Deep fibular nerve', '#d81b60'], SUR: ['腓腸神經', 'Sural nerve', '#5e35b1'],
+  TIB: ['脛神經（跟骨支）', 'Tibial nerve (calcaneal branches)', '#1e88e5'], MPL: ['足底內側神經', 'Medial plantar nerve', '#00897b'], LPL: ['足底外側神經', 'Lateral plantar nerve', '#f4511e'],
+  CLU: ['臀皮神經', 'Cluneal nerves', '#a1887f'], PUD: ['陰部神經', 'Pudendal nerve', '#ec407a'],
+};
+const NERVE_KEYS = Object.keys(NERVES);
+export const nerveName = (k) => (NERVES[k] ? `${NERVES[k][0]} ${NERVES[k][1]}` : k);
